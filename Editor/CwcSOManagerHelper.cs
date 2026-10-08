@@ -303,6 +303,154 @@ namespace CwcSOManager
         }
 
         /// <summary>
+        /// 获取指定 SO 类型的默认存储文件夹路径。
+        /// </summary>
+        /// <param name="type">SO 类类型</param>
+        /// <returns>相对路径，例如 Assets/Data/Levels/Enemies</returns>
+        public static string GetDefaultSaveFolderPath(Type type)
+        {
+            if (type == null)
+            {
+                return "Assets/Data";
+            }
+
+            var attr = type.GetCustomAttribute<CwcSOManageableAttribute>();
+            if (attr != null && !string.IsNullOrEmpty(attr.AssetsFolder))
+            {
+                return attr.AssetsFolder;
+            }
+
+            string path = attr != null ? attr.Path : "未分类";
+            return $"Assets/Data/{path}/{type.Name}";
+        }
+
+        /// <summary>
+        /// 一键整理项目中所有被 CwcSOManageable 标记的 SO 类型的资产到其默认路径。
+        /// </summary>
+        /// <param name="cleanEmptyFolders">是否在整理完成后清理 Assets/Data 下的空文件夹</param>
+        /// <returns>成功移动的资产数量</returns>
+        public static int OrganizeAllSOInstances(bool cleanEmptyFolders = true)
+        {
+            var soType = typeof(ScriptableObject);
+            var manageableTypes = TypeCache.GetTypesWithAttribute<CwcSOManageableAttribute>();
+            int movedCount = 0;
+
+            // 第一阶段：在开始移动前，预先创建并注册所有目标目录
+            foreach (var type in manageableTypes)
+            {
+                if (type == null || type.IsAbstract || !type.IsSubclassOf(soType))
+                {
+                    continue;
+                }
+
+                string defaultFolder = GetDefaultSaveFolderPath(type);
+                CreateDirectoryIfNeeded(defaultFolder);
+            }
+
+            // 确保所有创建的文件夹都在 AssetDatabase 内部完成刷新与注册，避免 MoveAsset 时报 Parent directory is not in asset database
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+
+            // 第二阶段：批量搬移资产
+            try
+            {
+                AssetDatabase.StartAssetEditing();
+
+                foreach (var type in manageableTypes)
+                {
+                    if (type == null || type.IsAbstract || !type.IsSubclassOf(soType))
+                    {
+                        continue;
+                    }
+
+                    string defaultFolder = GetDefaultSaveFolderPath(type);
+                    var assets = FindAllInstances(type);
+
+                    foreach (var asset in assets)
+                    {
+                        if (asset == null)
+                        {
+                            continue;
+                        }
+
+                        string currentPath = AssetDatabase.GetAssetPath(asset);
+                        string currentDir = Path.GetDirectoryName(currentPath).Replace("\\", "/");
+                        string targetDir = defaultFolder.Replace("\\", "/");
+
+                        if (string.Equals(currentDir, targetDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        string targetPath = Path.Combine(defaultFolder, asset.name + ".asset").Replace("\\", "/");
+                        string uniqueTargetPath = AssetDatabase.GenerateUniqueAssetPath(targetPath);
+
+                        string moveError = AssetDatabase.MoveAsset(currentPath, uniqueTargetPath);
+                        if (!string.IsNullOrEmpty(moveError))
+                        {
+                            Debug.LogError($"CwcSOManager: 移动文件 {asset.name} 失败！错误信息: {moveError}");
+                        }
+                        else
+                        {
+                            movedCount++;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                AssetDatabase.StopAssetEditing();
+            }
+
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+
+            // 第三阶段：清理空文件夹
+            if (cleanEmptyFolders)
+            {
+                CleanEmptyFolders("Assets/Data");
+                AssetDatabase.Refresh();
+            }
+
+            Debug.Log($"CwcSOManager: 一键整理完成，共成功迁移 {movedCount} 个资产文件。");
+            return movedCount;
+        }
+
+        /// <summary>
+        /// 递归清理指定目录下的空文件夹及其 .meta 文件。
+        /// </summary>
+        public static void CleanEmptyFolders(string startFolder)
+        {
+            if (string.IsNullOrEmpty(startFolder) || !Directory.Exists(startFolder))
+            {
+                return;
+            }
+
+            string[] subDirs = Directory.GetDirectories(startFolder);
+            foreach (var dir in subDirs)
+            {
+                CleanEmptyFolders(dir);
+            }
+
+            var remainingFiles = Directory.GetFiles(startFolder).Where(f => !f.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)).ToArray();
+            var remainingDirs = Directory.GetDirectories(startFolder);
+
+            if (remainingFiles.Length == 0 && remainingDirs.Length == 0)
+            {
+                string relativePath = startFolder.Replace("\\", "/");
+                int assetsIndex = relativePath.IndexOf("Assets/", StringComparison.OrdinalIgnoreCase);
+                if (assetsIndex >= 0)
+                {
+                    relativePath = relativePath.Substring(assetsIndex);
+                    if (!string.Equals(relativePath, "Assets/Data", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AssetDatabase.DeleteAsset(relativePath);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// 对实例列表进行就地排序。
         /// </summary>
         /// <param name="assets">要排序的实例列表</param>
@@ -439,13 +587,15 @@ namespace CwcSOManager
             }
 
             string cleanPath = path.Replace("\\", "/");
-            if (Directory.Exists(cleanPath))
+            if (AssetDatabase.IsValidFolder(cleanPath))
             {
                 return;
             }
 
-            // 递归创建 Unity 资产文件夹，这不仅创建操作系统物理文件夹，而且通知 AssetDatabase，防止生成 Meta 文件出错
+            // 递归创建 Unity 资产文件夹，通知 AssetDatabase 生成 Meta 文件
             string[] folders = cleanPath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (folders.Length == 0) return;
+
             string parent = folders[0]; // 必须是 Assets
 
             for (int i = 1; i < folders.Length; i++)
@@ -454,9 +604,16 @@ namespace CwcSOManager
                 string fullParentPath = parent;
                 string currentPath = $"{parent}/{child}";
 
-                if (!Directory.Exists(currentPath))
+                if (!AssetDatabase.IsValidFolder(currentPath))
                 {
-                    AssetDatabase.CreateFolder(fullParentPath, child);
+                    if (!Directory.Exists(currentPath))
+                    {
+                        AssetDatabase.CreateFolder(fullParentPath, child);
+                    }
+                    else
+                    {
+                        AssetDatabase.ImportAsset(currentPath, ImportAssetOptions.ForceSynchronousImport);
+                    }
                 }
                 parent = currentPath;
             }

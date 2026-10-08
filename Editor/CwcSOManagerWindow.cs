@@ -37,13 +37,21 @@ namespace CwcSOManager
         private Type _selectedType;
         private List<ScriptableObject> _instances = new List<ScriptableObject>();
         private readonly List<ScriptableObject> _filteredInstances = new List<ScriptableObject>();
-        private ScriptableObject _selectedInstance;
+        private readonly List<ScriptableObject> _selectedInstances = new List<ScriptableObject>();
+
+        #endregion
+
+        #region 公共属性
+
+        public ScriptableObject SelectedInstance => _selectedInstances.FirstOrDefault();
+        public IReadOnlyList<ScriptableObject> SelectedInstances => _selectedInstances;
 
         // 缓存字典与映射
         private List<CwcColumnInfo> _cachedColumns = new List<CwcColumnInfo>();
         private readonly Dictionary<ScriptableObject, SerializedObject> _serializedObjectCache = new Dictionary<ScriptableObject, SerializedObject>();
         private readonly List<SerializedObject> _tempUpdateList = new List<SerializedObject>();
         private readonly Dictionary<Type, int> _typeToTreeItemId = new Dictionary<Type, int>();
+        private readonly Dictionary<ScriptableObject, (Label label, TextField textField)> _activeNameCellMap = new Dictionary<ScriptableObject, (Label, TextField)>();
         private int _nextTreeItemId = 0;
 
         // 排序规则
@@ -84,6 +92,19 @@ namespace CwcSOManager
             window.Show();
         }
 
+        [MenuItem("Tools/CwcSOManager/Organize All Assets")]
+        public static void OrganizeAllAssetsMenu()
+        {
+            bool confirm = EditorUtility.DisplayDialog("Confirm Batch Organization",
+                "This action will move all manageable ScriptableObject instances in the project to their configured default folders and clean up empty folders in Assets/Data.\n\nDo you want to proceed?",
+                "Proceed", "Cancel");
+            if (confirm)
+            {
+                int count = CwcSOManagerHelper.OrganizeAllSOInstances(true);
+                EditorUtility.DisplayDialog("Organization Complete", $"Successfully organized {count} asset(s).", "OK");
+            }
+        }
+
         private void OnEnable()
         {
             // 从 EditorPrefs 恢复分割线位置
@@ -92,10 +113,16 @@ namespace CwcSOManager
             _splitterPos2 = _splitterPos1 + offset2;
 
             RefreshPathTree();
+
+            // 监听项目资源改变事件，保证外部或右侧 Inspector 更改名字时自动刷新列表
+            EditorApplication.projectChanged += OnProjectChanged;
         }
 
         private void OnDisable()
         {
+            // 注销事件监听，防止内存泄漏
+            EditorApplication.projectChanged -= OnProjectChanged;
+
             // 保存分割线位置
             if (_mainSplitView != null && _mainSplitView.fixedPane != null)
             {
@@ -114,6 +141,19 @@ namespace CwcSOManager
 
             // 显式清理缓存，防止内存泄漏
             _serializedObjectCache.Clear();
+            _activeNameCellMap.Clear();
+        }
+
+        /// <summary>
+        /// 项目资源更改时的事件回调，执行刷新以保持 UI 状态同步
+        /// </summary>
+        private void OnProjectChanged()
+        {
+            RefreshInstances();
+            if (_table != null)
+            {
+                _table.RefreshItems();
+            }
         }
 
         /// <summary>
@@ -437,10 +477,14 @@ namespace CwcSOManager
                 viewDataKey = "CwcSOManagerTable",
                 itemsSource = _filteredInstances,
                 sortingMode = ColumnSortingMode.Custom,
-                fixedItemHeight = 22
+                fixedItemHeight = 22,
+                selectionType = SelectionType.Multiple
             };
             _table.selectionChanged += OnTableSelectionChanged;
             _table.columnSortingChanged += OnTableColumnSortingChanged;
+            _table.AddManipulator(new ContextualMenuManipulator(OnTableContextualMenuPopulate));
+            _table.RegisterCallback<KeyDownEvent>(OnTableKeyDown);
+            _table.RegisterCallback<PointerDownEvent>(OnTablePointerDown, TrickleDown.TrickleDown);
             _centerMainContent.Add(_table);
         }
 
@@ -449,35 +493,8 @@ namespace CwcSOManager
             var toolbar = new Toolbar();
             container.Add(toolbar);
 
-            var btnNew = new Button(() =>
-            {
-                if (_selectedType == null) return;
-                string folderPath = GetDefaultSaveFolderPath(_selectedType);
-                var newAsset = CwcSOManagerHelper.CreateAndSaveAsset(_selectedType, folderPath, $"{_selectedType.Name}");
-                RefreshInstances();
-                _table.RefreshItems();
-                SelectInstance(newAsset);
-                SelectInstanceInTable(newAsset);
-            }) { text = "Create" };
+            var btnNew = new Button(CreateNewAsset) { text = "Create" };
             toolbar.Add(btnNew);
-
-            var btnCreateAt = new Button(() =>
-            {
-                if (_selectedType == null) return;
-                string folderPath = GetDefaultSaveFolderPath(_selectedType);
-                string targetFile = EditorUtility.SaveFilePanelInProject($"Choose Save Path for New {_selectedType.Name}", _selectedType.Name, "asset", "", folderPath);
-                if (!string.IsNullOrEmpty(targetFile))
-                {
-                    string targetDir = Path.GetDirectoryName(targetFile).Replace("\\", "/");
-                    string assetName = Path.GetFileNameWithoutExtension(targetFile);
-                    var newAsset = CwcSOManagerHelper.CreateAndSaveAsset(_selectedType, targetDir, assetName);
-                    RefreshInstances();
-                    _table.RefreshItems();
-                    SelectInstance(newAsset);
-                    SelectInstanceInTable(newAsset);
-                }
-            }) { text = "Create At..." };
-            toolbar.Add(btnCreateAt);
 
             var btnOrganize = new Button(() =>
             {
@@ -494,6 +511,23 @@ namespace CwcSOManager
                 }
             }) { text = "Organize Assets" };
             toolbar.Add(btnOrganize);
+
+            var btnOrganizeAll = new Button(() =>
+            {
+                bool confirm = EditorUtility.DisplayDialog("Confirm Batch Organization",
+                    "This action will move all manageable ScriptableObject instances in the project to their configured default folders and clean up empty folders in Assets/Data.\n\nDo you want to proceed?",
+                    "Proceed", "Cancel");
+                if (confirm)
+                {
+                    int count = CwcSOManagerHelper.OrganizeAllSOInstances(true);
+                    RefreshPathTree();
+                    ReloadTreeData();
+                    RefreshInstances();
+                    if (_table != null) _table.RefreshItems();
+                    EditorUtility.DisplayDialog("Organization Complete", $"Successfully organized {count} asset(s).", "OK");
+                }
+            }) { text = "Organize All", tooltip = "一键将所有受管类型的SO资产整理到对应的配置文件夹，并清理旧空文件夹" };
+            toolbar.Add(btnOrganizeAll);
 
             // 弹性填充器
             var spacer = new VisualElement { style = { flexGrow = 1, flexShrink = 1, minWidth = 10 } };
@@ -583,7 +617,6 @@ namespace CwcSOManager
 
                 // 动态构建列结构
                 BuildAssetNameColumn();
-                BuildActionsColumn();
                 BuildPropertyColumns();
 
                 _table.Rebuild();
@@ -644,7 +677,28 @@ namespace CwcSOManager
 
         private void SelectInstance(ScriptableObject asset)
         {
-            _selectedInstance = asset;
+            if (asset != null)
+            {
+                SelectInstances(new[] { asset });
+            }
+            else
+            {
+                SelectInstances(Enumerable.Empty<ScriptableObject>());
+            }
+        }
+
+        private void SelectInstances(IEnumerable<ScriptableObject> assets)
+        {
+            _selectedInstances.Clear();
+            if (assets != null)
+            {
+                _selectedInstances.AddRange(assets.Where(a => a != null));
+            }
+
+            // 同步给 Unity 编辑器 Selection.objects，以便在 Project View / Hierarchy 同步高亮
+            Selection.objects = _selectedInstances.ToArray();
+            ActiveEditorTracker.sharedTracker.ForceRebuild();
+
             _inspectorScrollView.Clear();
 
             if (_cachedEditor != null)
@@ -653,12 +707,12 @@ namespace CwcSOManager
                 _cachedEditor = null;
             }
 
-            if (_selectedInstance != null)
+            if (_selectedInstances.Count > 0)
             {
-                string path = AssetDatabase.GetAssetPath(_selectedInstance);
+                string path = AssetDatabase.GetAssetPath(_selectedInstances[0]);
                 EditorPrefs.SetString("CwcSOManager_LastSelectedInstancePath", path);
 
-                // 使用 IMGUIContainer 完美桥接 Unity 原生 Editor 绘制（100% 还原 Addressables 及资源头部所有选项）
+                // 使用 IMGUIContainer 完美桥接 Unity 原生 Editor 绘制（原生支持多选 Inspector）
                 var imguiContainer = new IMGUIContainer(DrawIMGUIInspector)
                 {
                     style = { flexGrow = 1 }
@@ -668,7 +722,7 @@ namespace CwcSOManager
             else
             {
                 EditorPrefs.SetString("CwcSOManager_LastSelectedInstancePath", "");
-                var placeholder = new Label("Select an instance to view its properties.")
+                var placeholder = new Label("Select one or more instances to view properties.")
                 {
                     style =
                     {
@@ -685,12 +739,18 @@ namespace CwcSOManager
 
         private void DrawIMGUIInspector()
         {
-            if (_selectedInstance == null) return;
+            if (_selectedInstances == null || _selectedInstances.Count == 0) return;
 
-            if (_cachedEditor == null || _cachedEditor.target != _selectedInstance)
+            // 检查缓存的 Editor 是否有效，或者 targets 是否改变
+            bool targetsMatch = _cachedEditor != null
+                && _cachedEditor.targets != null
+                && _cachedEditor.targets.Length == _selectedInstances.Count
+                && !_selectedInstances.Where((t, i) => i >= _cachedEditor.targets.Length || _cachedEditor.targets[i] != t).Any();
+
+            if (!targetsMatch)
             {
                 if (_cachedEditor != null) DestroyImmediate(_cachedEditor);
-                _cachedEditor = Editor.CreateEditor(_selectedInstance);
+                _cachedEditor = Editor.CreateEditor(_selectedInstances.ToArray());
             }
 
             if (_cachedEditor != null)
@@ -700,7 +760,13 @@ namespace CwcSOManager
                 _cachedEditor.OnInspectorGUI();
                 if (EditorGUI.EndChangeCheck())
                 {
-                    EditorUtility.SetDirty(_selectedInstance);
+                    foreach (var instance in _selectedInstances)
+                    {
+                        if (instance != null)
+                        {
+                            EditorUtility.SetDirty(instance);
+                        }
+                    }
                 }
             }
         }
@@ -715,111 +781,122 @@ namespace CwcSOManager
             {
                 title = "Asset Name",
                 name = "Asset Name",
-                width = 120,
+                width = 150,
                 sortable = true,
-                makeCell = () => new Label { style = { flexGrow = 1, unityTextAlign = TextAnchor.MiddleLeft, overflow = Overflow.Hidden, paddingLeft = 10 } },
+                makeCell = () =>
+                {
+                    var container = new VisualElement
+                    {
+                        style =
+                        {
+                            flexGrow = 1,
+                            flexDirection = FlexDirection.Row,
+                            alignItems = Align.Center,
+                            paddingLeft = 8,
+                            paddingRight = 4
+                        }
+                    };
+
+                    var label = new Label
+                    {
+                        style =
+                        {
+                            flexGrow = 1,
+                            unityTextAlign = TextAnchor.MiddleLeft,
+                            overflow = Overflow.Hidden
+                        }
+                    };
+
+                    var textField = new TextField
+                    {
+                        style =
+                        {
+                            flexGrow = 1,
+                            display = DisplayStyle.None,
+                            marginLeft = 0,
+                            marginRight = 0,
+                            marginTop = 0,
+                            marginBottom = 0
+                        }
+                    };
+
+                    container.Add(label);
+                    container.Add(textField);
+
+                    // 单击选中，双击进入就地重命名
+                    label.RegisterCallback<PointerDownEvent>(evt =>
+                    {
+                        if (evt.button != 0) return;
+                        if (container.userData is ScriptableObject asset && asset != null)
+                        {
+                            SelectInstance(asset);
+
+                            if (evt.clickCount == 2)
+                            {
+                                StartCellInlineRename(label, textField, asset);
+                                evt.StopPropagation();
+                            }
+                        }
+                    });
+
+                    // 回车或失焦提交重命名，Esc 取消
+                    textField.RegisterCallback<KeyDownEvent>(evt =>
+                    {
+                        if (evt.keyCode == KeyCode.Return || evt.keyCode == KeyCode.KeypadEnter)
+                        {
+                            CommitCellInlineRename(label, textField, container.userData as ScriptableObject);
+                            evt.StopPropagation();
+                        }
+                        else if (evt.keyCode == KeyCode.Escape)
+                        {
+                            CancelCellInlineRename(label, textField, container.userData as ScriptableObject);
+                            evt.StopPropagation();
+                        }
+                    });
+
+                    textField.RegisterCallback<FocusOutEvent>(evt =>
+                    {
+                        if (textField.style.display == DisplayStyle.Flex)
+                        {
+                            CommitCellInlineRename(label, textField, container.userData as ScriptableObject);
+                        }
+                    });
+
+                    return container;
+                },
                 bindCell = (VisualElement element, int index) =>
                 {
                     if (index >= _filteredInstances.Count) return;
                     var asset = _filteredInstances[index];
-                    var label = element as Label;
-                    if (asset == null) return;
+                    var container = element as VisualElement;
+                    if (container == null || asset == null) return;
 
+                    var label = container.Q<Label>();
+                    var textField = container.Q<TextField>();
+                    if (label == null || textField == null) return;
+
+                    container.userData = asset;
                     label.text = asset.name;
+                    label.style.display = DisplayStyle.Flex;
+                    textField.style.display = DisplayStyle.None;
+
+                    _activeNameCellMap[asset] = (label, textField);
                 },
-                unbindCell = (VisualElement element, int index) => {}
+                unbindCell = (VisualElement element, int index) =>
+                {
+                    var container = element as VisualElement;
+                    if (container != null && container.userData is ScriptableObject asset)
+                    {
+                        _activeNameCellMap.Remove(asset);
+                        container.userData = null;
+                    }
+                }
             };
 
             _table.columns.Add(assetNameColumn);
         }
 
-        private void BuildActionsColumn()
-        {
-            var actionsColumn = new Column
-            {
-                title = "Actions",
-                name = "Actions",
-                width = 90,
-                sortable = false,
-                makeCell = () =>
-                {
-                    var cell = new VisualElement();
-                    cell.style.flexDirection = FlexDirection.Row;
-                    cell.style.alignItems = Align.Center;
-                    cell.style.justifyContent = Justify.Center;
-                    cell.style.flexGrow = 1;
 
-                    var btnCopy = new Button
-                    {
-                        style =
-                        {
-                            width = 20,
-                            height = 20,
-                            backgroundImage = new StyleBackground(EditorGUIUtility.IconContent("Clipboard").image as Texture2D),
-                            marginRight = 4
-                        },
-                        tooltip = "Copy this instance"
-                    };
-                    btnCopy.RegisterCallback<ClickEvent>(OnCopyButtonActionClick);
-
-                    var btnPing = new Button
-                    {
-                        style =
-                        {
-                            width = 20,
-                            height = 20,
-                            backgroundImage = new StyleBackground(EditorGUIUtility.IconContent("d_Animation.FilterBySelection").image as Texture2D),
-                            marginRight = 4
-                        },
-                        tooltip = "Ping this instance in Project window"
-                    };
-                    btnPing.RegisterCallback<ClickEvent>(OnPingButtonActionClick);
-
-                    var btnDelete = new Button
-                    {
-                        style =
-                        {
-                            width = 20,
-                            height = 20,
-                            backgroundImage = new StyleBackground(EditorGUIUtility.IconContent("d_TreeEditor.Trash").image as Texture2D)
-                        },
-                        tooltip = "Delete this instance"
-                    };
-                    btnDelete.RegisterCallback<ClickEvent>(OnDeleteButtonActionClick);
-
-                    cell.Add(btnCopy);
-                    cell.Add(btnPing);
-                    cell.Add(btnDelete);
-                    return cell;
-                },
-                bindCell = (VisualElement element, int index) =>
-                {
-                    if (index >= _filteredInstances.Count) return;
-                    var asset = _filteredInstances[index];
-                    if (asset == null) return;
-
-                    var buttons = element.Query<Button>().ToList();
-                    if (buttons.Count < 3) return;
-
-                    // 仅绑定数据引用，不注册事件，杜绝 GC Alloc 与内存泄漏
-                    buttons[0].userData = asset;
-                    buttons[1].userData = asset;
-                    buttons[2].userData = asset;
-                },
-                unbindCell = (VisualElement element, int index) =>
-                {
-                    var buttons = element.Query<Button>().ToList();
-                    if (buttons.Count >= 3)
-                    {
-                        buttons[0].userData = null;
-                        buttons[1].userData = null;
-                        buttons[2].userData = null;
-                    }
-                }
-            };
-
-            _table.columns.Add(actionsColumn);
-        }
 
         private void BuildPropertyColumns()
         {
@@ -842,6 +919,7 @@ namespace CwcSOManager
                         if (index >= _filteredInstances.Count) return;
                         var asset = _filteredInstances[index];
                         if (asset == null) return;
+                        element.userData = asset;
 
                         var serializedObject = GetOrCreateSerializedObject(asset);
                         var property = serializedObject.FindProperty(fieldName);
@@ -854,6 +932,7 @@ namespace CwcSOManager
                     };
                     column.unbindCell = (VisualElement element, int index) =>
                     {
+                        element.userData = null;
                         (element as CwcPreviewElement).Unbind();
                     };
                 }
@@ -875,6 +954,7 @@ namespace CwcSOManager
                         if (index >= _filteredInstances.Count) return;
                         var asset = _filteredInstances[index];
                         if (asset == null) return;
+                        element.userData = asset;
 
                         var serializedObject = GetOrCreateSerializedObject(asset);
                         var property = serializedObject.FindProperty(fieldName);
@@ -886,7 +966,8 @@ namespace CwcSOManager
                     };
                     column.unbindCell = (VisualElement element, int index) =>
                     {
-                        element.Q<PropertyField>().Unbind();
+                        element.userData = null;
+                        element.Q<PropertyField>()?.Unbind();
                     };
                 }
 
@@ -926,10 +1007,108 @@ namespace CwcSOManager
             }
         }
 
+        /// <summary>
+        /// 监听表格区域的鼠标按下事件，以点击的具体位置为准判断是否命中资产行或空白区域
+        /// </summary>
+        private void OnTablePointerDown(PointerDownEvent evt)
+        {
+            if (_table == null) return;
+
+            // 仅拦截鼠标左键 (0) 与右键 (1)
+            if (evt.button != 0 && evt.button != 1) return;
+
+            var picked = _table.panel?.Pick(evt.position);
+            ScriptableObject clickedAsset = null;
+            var curr = picked;
+
+            while (curr != null && curr != _table)
+            {
+                if (curr.userData is ScriptableObject so)
+                {
+                    clickedAsset = so;
+                    break;
+                }
+
+                // 排除点击表头的情况
+                if (curr.ClassListContains("unity-multi-column-header") || curr.ClassListContains("unity-multi-column-header__column"))
+                {
+                    return;
+                }
+
+                curr = curr.parent;
+            }
+
+            if (clickedAsset == null)
+            {
+                // 以点击位置为准：点击了空白区域，清空之前选中的资产状态
+                _table.ClearSelection();
+                SelectInstances(Enumerable.Empty<ScriptableObject>());
+            }
+            else
+            {
+                // 右键点击在某资产行上时，如果它未被选中，自动将选中焦点切到该资产
+                if (evt.button == 1 && !_selectedInstances.Contains(clickedAsset))
+                {
+                    SelectInstance(clickedAsset);
+                    SelectInstanceInTable(clickedAsset);
+                }
+            }
+        }
+
         private void OnTableSelectionChanged(IEnumerable<object> selectedItems)
         {
-            var item = selectedItems.FirstOrDefault() as ScriptableObject;
-            SelectInstance(item);
+            var items = selectedItems != null ? selectedItems.OfType<ScriptableObject>().ToList() : new List<ScriptableObject>();
+            SelectInstances(items);
+        }
+
+        private void OnTableKeyDown(KeyDownEvent evt)
+        {
+            // 若当前焦点处于文本输入组件中，避免响应表格快捷键，防止误删或误全选
+            var focusElement = rootVisualElement.focusController?.focusedElement;
+            if (focusElement is TextInputBaseField<string> || focusElement is TextElement || (focusElement != null && focusElement.GetType().Name.Contains("TextInput")))
+            {
+                return;
+            }
+
+            // Ctrl+A / Cmd+A 全选
+            if (evt.actionKey && evt.keyCode == KeyCode.A)
+            {
+                if (_filteredInstances.Count > 0 && _table != null)
+                {
+                    _table.SetSelection(Enumerable.Range(0, _filteredInstances.Count));
+                    evt.StopPropagation();
+                }
+            }
+            // Delete 或 Backspace 批量删除（兼顾 Windows 与 macOS）
+            else if (evt.keyCode == KeyCode.Delete || evt.keyCode == KeyCode.Backspace)
+            {
+                DeleteSelectedAssets();
+                evt.StopPropagation();
+            }
+            // Ctrl+D / Cmd+D 批量复制/生成副本
+            else if (evt.actionKey && evt.keyCode == KeyCode.D)
+            {
+                CopySelectedAssets();
+                evt.StopPropagation();
+            }
+            // F2 重命名（单选时生效，触发就地编辑）
+            else if (evt.keyCode == KeyCode.F2)
+            {
+                if (_selectedInstances.Count == 1)
+                {
+                    TriggerInlineRename(_selectedInstances[0]);
+                    evt.StopPropagation();
+                }
+            }
+            // Space 定位/高亮选中资产
+            else if (evt.keyCode == KeyCode.Space)
+            {
+                if (_selectedInstances.Count > 0)
+                {
+                    PingSelectedAssets();
+                    evt.StopPropagation();
+                }
+            }
         }
 
         private void OnTableColumnSortingChanged()
@@ -956,14 +1135,7 @@ namespace CwcSOManager
                 return savedOverride;
             }
 
-            var attr = type.GetCustomAttribute<CwcSOManageableAttribute>();
-            if (attr != null && !string.IsNullOrEmpty(attr.AssetsFolder))
-            {
-                return attr.AssetsFolder;
-            }
-
-            string path = attr != null ? attr.Path : "Uncategorized";
-            return $"Assets/Data/{path}";
+            return CwcSOManagerHelper.GetDefaultSaveFolderPath(type);
         }
 
         private void SetOverrideSaveFolderPath(Type type, string path)
@@ -992,7 +1164,7 @@ namespace CwcSOManager
                 var asset = AssetDatabase.LoadAssetAtPath<ScriptableObject>(lastInstancePath);
                 if (asset != null)
                 {
-                    _selectedInstance = asset;
+                    SelectInstances(new[] { asset });
                     SelectInstanceInTable(asset);
                 }
             }
@@ -1009,7 +1181,7 @@ namespace CwcSOManager
 
         private void SelectInstanceInTable(ScriptableObject asset)
         {
-            if (asset == null) return;
+            if (asset == null || _table == null) return;
             int index = _filteredInstances.IndexOf(asset);
             if (index >= 0)
             {
@@ -1017,47 +1189,306 @@ namespace CwcSOManager
             }
         }
 
-        private void OnCopyButtonActionClick(ClickEvent evt)
+        private void SelectInstancesInTable(IEnumerable<ScriptableObject> assets)
         {
-            if (evt.currentTarget is Button btn && btn.userData is ScriptableObject asset && _selectedType != null)
+            if (assets == null || _table == null) return;
+            var indices = assets.Select(a => _filteredInstances.IndexOf(a)).Where(idx => idx >= 0).ToList();
+            if (indices.Count > 0)
             {
-                string folderPath = GetDefaultSaveFolderPath(_selectedType);
-                var newAsset = CwcSOManagerHelper.CreateAndSaveAsset(_selectedType, folderPath, $"{asset.name}_Copy", asset);
-                RefreshInstances();
-                _table.RefreshItems();
-                SelectInstance(newAsset);
-                SelectInstanceInTable(newAsset);
+                _table.SetSelection(indices);
             }
         }
 
-        private void OnPingButtonActionClick(ClickEvent evt)
+        /// <summary>
+        /// 填充右键上下文菜单（支持空白区域与选中行）
+        /// </summary>
+        private void OnTableContextualMenuPopulate(ContextualMenuPopulateEvent evt)
         {
-            if (evt.currentTarget is Button btn && btn.userData is ScriptableObject asset)
-            {
-                EditorGUIUtility.PingObject(asset);
-            }
-        }
+            if (_selectedType == null) return;
 
-        private void OnDeleteButtonActionClick(ClickEvent evt)
-        {
-            if (evt.currentTarget is Button btn && btn.userData is ScriptableObject asset)
+            // 1. 空白区域右键菜单
+            if (_selectedInstances.Count == 0)
             {
-                bool confirm = EditorUtility.DisplayDialog("Confirm Delete", $"Are you sure you want to delete asset '{asset.name}'?", "Yes", "No");
-                if (confirm)
+                evt.menu.AppendAction($"Create New {_selectedType.Name}", (a) => CreateNewAsset());
+                evt.menu.AppendSeparator();
+                evt.menu.AppendAction("Reveal Folder in Project", (a) => RevealCurrentFolderInProject());
+                evt.menu.AppendAction("Organize Assets", (a) =>
                 {
-                    if (_selectedInstance == asset)
+                    string folderPath = GetDefaultSaveFolderPath(_selectedType);
+                    CwcSOManagerHelper.MoveAllSOInstancesToDefaultFolder(_selectedType, folderPath);
+                    RefreshInstances();
+                    if (_table != null) _table.RefreshItems();
+                });
+                evt.menu.AppendAction("Refresh", (a) =>
+                {
+                    RefreshPathTree();
+                    ReloadTreeData();
+                    RefreshInstances();
+                    if (_table != null) _table.RefreshItems();
+                });
+                return;
+            }
+
+            // 2. 选中项右键菜单
+            if (_selectedInstances.Count == 1)
+            {
+                var asset = _selectedInstances[0];
+                evt.menu.AppendAction("Rename\tF2", (a) => TriggerInlineRename(asset));
+                evt.menu.AppendAction("Duplicate\tCtrl+D", (a) => CopySelectedAssets());
+                evt.menu.AppendAction("Ping in Project\tSpace", (a) => PingSelectedAssets());
+                evt.menu.AppendAction("Copy Asset Path", (a) =>
+                {
+                    string p = AssetDatabase.GetAssetPath(asset);
+                    EditorGUIUtility.systemCopyBuffer = p;
+                });
+                evt.menu.AppendSeparator();
+                evt.menu.AppendAction("Delete\tDel", (a) => DeleteSelectedAssets());
+            }
+            else
+            {
+                evt.menu.AppendAction($"Duplicate Selection ({_selectedInstances.Count})\tCtrl+D", (a) => CopySelectedAssets());
+                evt.menu.AppendAction($"Ping Selection ({_selectedInstances.Count})\tSpace", (a) => PingSelectedAssets());
+                evt.menu.AppendSeparator();
+                evt.menu.AppendAction($"Delete Selected ({_selectedInstances.Count})\tDel", (a) => DeleteSelectedAssets());
+            }
+        }
+
+        /// <summary>
+        /// 创建新资产并自动聚焦触发就地重命名
+        /// </summary>
+        private void CreateNewAsset()
+        {
+            if (_selectedType == null) return;
+            string folderPath = GetDefaultSaveFolderPath(_selectedType);
+            var newAsset = CwcSOManagerHelper.CreateAndSaveAsset(_selectedType, folderPath, $"{_selectedType.Name}");
+            RefreshInstances();
+            if (_table != null) _table.RefreshItems();
+            SelectInstance(newAsset);
+            SelectInstanceInTable(newAsset);
+
+            // 延迟渲染后无缝激活就地重命名输入框
+            rootVisualElement.schedule.Execute(() =>
+            {
+                TriggerInlineRename(newAsset);
+            }).StartingIn(50);
+        }
+
+        /// <summary>
+        /// 在 Project 视窗中高亮当前类型的存储文件夹
+        /// </summary>
+        private void RevealCurrentFolderInProject()
+        {
+            if (_selectedType == null) return;
+            string folderPath = GetDefaultSaveFolderPath(_selectedType);
+            var folderAsset = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(folderPath);
+            if (folderAsset != null)
+            {
+                EditorGUIUtility.PingObject(folderAsset);
+                Selection.activeObject = folderAsset;
+            }
+        }
+
+        /// <summary>
+        /// 启动单元格就地重命名
+        /// </summary>
+        private void StartCellInlineRename(Label label, TextField textField, ScriptableObject asset)
+        {
+            if (asset == null || label == null || textField == null) return;
+
+            label.style.display = DisplayStyle.None;
+            textField.style.display = DisplayStyle.Flex;
+            textField.value = asset.name;
+            textField.Focus();
+            textField.SelectAll();
+        }
+
+        /// <summary>
+        /// 提交就地重命名并安全保存
+        /// </summary>
+        private void CommitCellInlineRename(Label label, TextField textField, ScriptableObject asset)
+        {
+            if (asset == null || label == null || textField == null) return;
+
+            string newName = textField.value?.Trim();
+            textField.style.display = DisplayStyle.None;
+            label.style.display = DisplayStyle.Flex;
+
+            if (string.IsNullOrEmpty(newName) || newName == asset.name)
+            {
+                label.text = asset.name;
+                return;
+            }
+
+            char[] invalidChars = Path.GetInvalidFileNameChars();
+            if (newName.IndexOfAny(invalidChars) >= 0)
+            {
+                EditorUtility.DisplayDialog("Invalid Name", "Asset name contains invalid characters.", "OK");
+                label.text = asset.name;
+                return;
+            }
+
+            string assetPath = AssetDatabase.GetAssetPath(asset);
+            string error = AssetDatabase.RenameAsset(assetPath, newName);
+            if (!string.IsNullOrEmpty(error))
+            {
+                Debug.LogError($"CwcSOManager: 重命名失败！错误信息: {error}");
+                label.text = asset.name;
+            }
+            else
+            {
+                AssetDatabase.SaveAssets();
+                AssetDatabase.Refresh();
+                label.text = asset.name;
+                RefreshInstances();
+                if (_table != null) _table.RefreshItems();
+            }
+        }
+
+        /// <summary>
+        /// 取消就地重命名并恢复原名展示
+        /// </summary>
+        private void CancelCellInlineRename(Label label, TextField textField, ScriptableObject asset)
+        {
+            if (label == null || textField == null) return;
+            textField.style.display = DisplayStyle.None;
+            label.style.display = DisplayStyle.Flex;
+            if (asset != null)
+            {
+                label.text = asset.name;
+            }
+        }
+
+        /// <summary>
+        /// 触发目标资产的就地重命名（支持从键盘快捷键、右键菜单或新建后调用）
+        /// </summary>
+        private void TriggerInlineRename(ScriptableObject asset)
+        {
+            if (asset == null) return;
+
+            if (_activeNameCellMap.TryGetValue(asset, out var cell))
+            {
+                StartCellInlineRename(cell.label, cell.textField, asset);
+            }
+            else
+            {
+                int index = _filteredInstances.IndexOf(asset);
+                if (index >= 0 && _table != null)
+                {
+                    _table.ScrollToItem(index);
+                    rootVisualElement.schedule.Execute(() =>
                     {
-                        SelectInstance(null);
+                        if (_activeNameCellMap.TryGetValue(asset, out var targetCell))
+                        {
+                            StartCellInlineRename(targetCell.label, targetCell.textField, asset);
+                        }
+                    }).StartingIn(50);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 批量复制选中资产的辅助逻辑
+        /// </summary>
+        private void CopySelectedAssets()
+        {
+            var targets = _selectedInstances.Where(a => a != null).ToList();
+            if (targets.Count == 0 || _selectedType == null) return;
+
+            string folderPath = GetDefaultSaveFolderPath(_selectedType);
+            var createdAssets = new List<ScriptableObject>();
+
+            AssetDatabase.StartAssetEditing();
+            try
+            {
+                foreach (var asset in targets)
+                {
+                    var newAsset = CwcSOManagerHelper.CreateAndSaveAsset(_selectedType, folderPath, $"{asset.name}_Copy", asset);
+                    if (newAsset != null)
+                    {
+                        createdAssets.Add(newAsset);
                     }
-                    string assetPath = AssetDatabase.GetAssetPath(asset);
-                    AssetDatabase.DeleteAsset(assetPath);
+                }
+            }
+            finally
+            {
+                AssetDatabase.StopAssetEditing();
+                AssetDatabase.SaveAssets();
+                AssetDatabase.Refresh();
+            }
+
+            RefreshInstances();
+            if (_table != null)
+            {
+                _table.RefreshItems();
+            }
+
+            if (createdAssets.Count > 0)
+            {
+                SelectInstances(createdAssets);
+                SelectInstancesInTable(createdAssets);
+            }
+        }
+
+        /// <summary>
+        /// 定位/高亮选中资产的辅助逻辑
+        /// </summary>
+        private void PingSelectedAssets()
+        {
+            if (_selectedInstances.Count == 0) return;
+            if (_selectedInstances.Count == 1)
+            {
+                EditorGUIUtility.PingObject(_selectedInstances[0]);
+            }
+            else
+            {
+                Selection.objects = _selectedInstances.ToArray();
+            }
+        }
+
+        /// <summary>
+        /// 批量删除选中资产的辅助逻辑
+        /// </summary>
+        private void DeleteSelectedAssets()
+        {
+            var targets = _selectedInstances.Where(a => a != null).ToList();
+            if (targets.Count == 0) return;
+
+            string message = targets.Count == 1
+                ? $"Are you sure you want to delete asset '{targets[0].name}'?"
+                : $"Are you sure you want to delete {targets.Count} selected assets?";
+
+            bool confirm = EditorUtility.DisplayDialog("Confirm Delete", message, "Yes", "No");
+            if (confirm)
+            {
+                AssetDatabase.StartAssetEditing();
+                try
+                {
+                    foreach (var asset in targets)
+                    {
+                        string assetPath = AssetDatabase.GetAssetPath(asset);
+                        if (!string.IsNullOrEmpty(assetPath))
+                        {
+                            AssetDatabase.DeleteAsset(assetPath);
+                        }
+                    }
+                }
+                finally
+                {
+                    AssetDatabase.StopAssetEditing();
                     AssetDatabase.SaveAssets();
                     AssetDatabase.Refresh();
-                    RefreshInstances();
+                }
+
+                SelectInstances(Enumerable.Empty<ScriptableObject>());
+                RefreshInstances();
+                if (_table != null)
+                {
                     _table.RefreshItems();
                 }
             }
         }
+
+
 
         private void Update()
         {
@@ -1124,8 +1555,36 @@ namespace CwcSOManager
     {
         private readonly Image _previewImage;
         private readonly ObjectField _objectField;
-        private Type _type;
+        private Type _type = typeof(UnityEngine.Object);
         private UnityEngine.Object _value;
+        private SerializedProperty _property;
+
+        public UnityEngine.Object value
+        {
+            get => _value;
+            set
+            {
+                if (value == _value)
+                    return;
+
+                var previous = _value;
+                SetValueWithoutNotify(value);
+
+                using var evt = ChangeEvent<UnityEngine.Object>.GetPooled(previous, value);
+                evt.target = this;
+                SendEvent(evt);
+            }
+        }
+
+        public Type Type
+        {
+            get => _type;
+            set
+            {
+                _type = value ?? typeof(UnityEngine.Object);
+                _objectField.objectType = _type;
+            }
+        }
 
         public CwcPreviewElement(float size)
         {
@@ -1137,6 +1596,7 @@ namespace CwcSOManager
 
             _previewImage = new Image
             {
+                scaleMode = ScaleMode.ScaleToFit,
                 style =
                 {
                     width = imgSize,
@@ -1163,25 +1623,15 @@ namespace CwcSOManager
             Add(_objectField);
 
             // 注册 Drag & Drop 原生回调
-            _previewImage.RegisterCallback<DragEnterEvent>(evt => DragAndDrop.visualMode = DragAndDropVisualMode.Copy);
-            _previewImage.RegisterCallback<DragUpdatedEvent>(evt => DragAndDrop.visualMode = DragAndDropVisualMode.Copy);
-            _previewImage.RegisterCallback<DragPerformEvent>(evt =>
-            {
-                DragAndDrop.AcceptDrag();
-                if (DragAndDrop.objectReferences.Length > 0)
-                {
-                    var draggedObj = DragAndDrop.objectReferences[0];
-                    if (_type != null && _type.IsInstanceOfType(draggedObj))
-                    {
-                        value = draggedObj;
-                    }
-                }
-            });
+            RegisterCallback<DragEnterEvent>(OnDragEnter);
+            RegisterCallback<DragUpdatedEvent>(OnDragUpdated);
+            RegisterCallback<DragPerformEvent>(OnDragPerform);
         }
 
-        private void OnObjectFieldValueChanged(ChangeEvent<UnityEngine.Object> evt)
+        public void BindProperty(SerializedProperty property)
         {
-            value = evt.newValue;
+            _property = property;
+            UnityEditor.UIElements.BindingExtensions.BindProperty(this, property);
         }
 
         public void SetValueWithoutNotify(UnityEngine.Object newValue)
@@ -1189,67 +1639,168 @@ namespace CwcSOManager
             _value = newValue;
             _objectField.SetValueWithoutNotify(_value);
 
-            Texture2D texture = null;
-            if (newValue != null)
+            if (newValue is Sprite sprite)
             {
-                if (newValue is Texture2D t2d)
-                {
-                    texture = t2d;
-                }
-                else if (newValue is Sprite sprite)
-                {
-                    texture = sprite.texture;
-                }
-                else
-                {
-                    texture = AssetPreview.GetAssetPreview(newValue);
-                }
+                _previewImage.image = null;
+                _previewImage.sprite = sprite;
             }
-            _previewImage.image = texture;
-        }
-
-        public UnityEngine.Object value
-        {
-            get => _value;
-            set
+            else if (newValue is Texture2D t2d)
             {
-                if (value == _value)
-                    return;
-
-                var previous = _value;
-                SetValueWithoutNotify(value);
-
-                using var evt = ChangeEvent<UnityEngine.Object>.GetPooled(previous, value);
-                evt.target = this;
-                SendEvent(evt);
+                _previewImage.sprite = null;
+                _previewImage.image = t2d;
             }
-        }
-
-        public Type Type
-        {
-            get => _type;
-            set
+            else if (newValue != null)
             {
-                _type = value;
-                _objectField.objectType = value;
+                _previewImage.sprite = null;
+                _previewImage.image = AssetPreview.GetAssetPreview(newValue);
+            }
+            else
+            {
+                _previewImage.sprite = null;
+                _previewImage.image = null;
             }
         }
 
         public static Type GetPropertyType(SerializedProperty property)
         {
-            if (property.type.Contains("Texture"))
+            if (property == null) return typeof(UnityEngine.Object);
+
+            if (property.propertyType == SerializedPropertyType.ObjectReference)
             {
-                return typeof(Texture);
-            }
-            if (property.type.Contains("Sprite"))
-            {
-                return typeof(Sprite);
-            }
-            if (property.type.Contains("GameObject"))
-            {
-                return typeof(GameObject);
+                string typeName = property.type;
+                if (typeName.Contains("Sprite"))
+                {
+                    return typeof(Sprite);
+                }
+                if (typeName.Contains("Texture"))
+                {
+                    return typeof(Texture);
+                }
+                if (typeName.Contains("GameObject"))
+                {
+                    return typeof(GameObject);
+                }
             }
             return typeof(UnityEngine.Object);
+        }
+
+        private void OnObjectFieldValueChanged(ChangeEvent<UnityEngine.Object> evt)
+        {
+            UpdatePropertyValue(evt.newValue);
+        }
+
+        private void OnDragEnter(DragEnterEvent evt)
+        {
+            if (IsValidDrag())
+            {
+                DragAndDrop.visualMode = DragAndDropVisualMode.Copy;
+                evt.StopPropagation();
+            }
+        }
+
+        private void OnDragUpdated(DragUpdatedEvent evt)
+        {
+            if (IsValidDrag())
+            {
+                DragAndDrop.visualMode = DragAndDropVisualMode.Copy;
+                evt.StopPropagation();
+            }
+        }
+
+        private void OnDragPerform(DragPerformEvent evt)
+        {
+            if (IsValidDrag())
+            {
+                DragAndDrop.AcceptDrag();
+                var validObj = GetValidDraggedObject();
+                if (validObj != null)
+                {
+                    UpdatePropertyValue(validObj);
+                }
+                evt.StopPropagation();
+            }
+        }
+
+        private bool IsValidDrag()
+        {
+            if (DragAndDrop.objectReferences.Length == 0) return false;
+            var obj = DragAndDrop.objectReferences[0];
+            return TryGetCompatibleObject(obj, out _);
+        }
+
+        private UnityEngine.Object GetValidDraggedObject()
+        {
+            if (DragAndDrop.objectReferences.Length == 0) return null;
+            TryGetCompatibleObject(DragAndDrop.objectReferences[0], out var validObj);
+            return validObj;
+        }
+
+        private bool TryGetCompatibleObject(UnityEngine.Object dragged, out UnityEngine.Object compatible)
+        {
+            compatible = null;
+            if (dragged == null) return false;
+
+            var targetType = _type ?? typeof(UnityEngine.Object);
+
+            // 1. 直接匹配类型
+            if (targetType.IsInstanceOfType(dragged))
+            {
+                compatible = dragged;
+                return true;
+            }
+
+            // 2. 如果目标是 Sprite，拖入的是 Texture2D 资源
+            if (targetType == typeof(Sprite) && dragged is Texture2D)
+            {
+                string path = AssetDatabase.GetAssetPath(dragged);
+                if (!string.IsNullOrEmpty(path))
+                {
+                    var sprite = AssetDatabase.LoadAssetAtPath<Sprite>(path);
+                    if (sprite != null)
+                    {
+                        compatible = sprite;
+                        return true;
+                    }
+                    var allSubAssets = AssetDatabase.LoadAllAssetsAtPath(path);
+                    foreach (var asset in allSubAssets)
+                    {
+                        if (asset is Sprite s)
+                        {
+                            compatible = s;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // 3. 如果目标是 Texture/Texture2D，拖入的是 Sprite 资源
+            if ((targetType == typeof(Texture) || targetType == typeof(Texture2D)) && dragged is Sprite spriteAsset)
+            {
+                if (spriteAsset.texture != null)
+                {
+                    compatible = spriteAsset.texture;
+                    return true;
+                }
+            }
+
+            // 4. 通用 Object 类型
+            if (targetType == typeof(UnityEngine.Object))
+            {
+                compatible = dragged;
+                return true;
+            }
+
+            return false;
+        }
+
+        private void UpdatePropertyValue(UnityEngine.Object newValue)
+        {
+            value = newValue;
+            if (_property != null && _property.serializedObject != null)
+            {
+                _property.objectReferenceValue = newValue;
+                _property.serializedObject.ApplyModifiedProperties();
+            }
         }
     }
 

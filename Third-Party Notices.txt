@@ -1,0 +1,7 @@
+CwcSOManager Third-Party Notices and Licenses
+=============================================
+
+This package contains no third-party proprietary code or dependencies.
+It relies solely on standard Unity Editor APIs and UI Toolkit:
+- UnityEngine.UIElements
+- UnityEditor.UIElements

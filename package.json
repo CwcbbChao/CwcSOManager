@@ -1,0 +1,22 @@
+{
+  "name": "com.cwcbb.cwc-somanager",
+  "version": "1.1.0",
+  "displayName": "CwcSOManager - ScriptableObject Visual Management Tool",
+  "description": "A high-performance, lightweight ScriptableObject visual manager and tabular editor built on Unity UI Toolkit. Features infinite-tier categorization, MultiColumnListView tabular editing, bidirectional data binding, thumbnail previews, inline renaming, and batch asset organization.",
+  "unity": "2021.3",
+  "unityRelease": "0f1",
+  "keywords": [
+    "scriptableobject",
+    "data-editor",
+    "ui-toolkit",
+    "inspector",
+    "table-view",
+    "workflow",
+    "productivity"
+  ],
+  "author": {
+    "name": "Cwcbb",
+    "url": "https://github.com/CwcbbChao"
+  },
+  "license": "SEE LICENSE IN LICENSE"
+}

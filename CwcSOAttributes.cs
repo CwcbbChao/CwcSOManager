@@ -23,7 +23,7 @@ namespace CwcSOManager
         /// 构造函数。
         /// </summary>
         /// <param name="path">分类折叠路径，例如 "系统/道具/武器/近战"</param>
-        /// <param name="assetsFolder">指定实例创建的默认存放路径（相对路径，如 Assets/Data/...）。如果为空，则默认保存在 Assets/Data/{Path} 下</param>
+        /// <param name="assetsFolder">指定实例创建的默认存放路径（相对路径，如 Assets/Data/...）。如果为空，则默认保存在 Assets/Data/{Path}/{TypeName} 下</param>
         public CwcSOManageableAttribute(string path = "未分类", string assetsFolder = "")
         {
             Path = path;
